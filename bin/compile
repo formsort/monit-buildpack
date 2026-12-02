@@ -1,98 +1,95 @@
 #!/usr/bin/env bash
-# bin/compile <build-dir> <cache-dir>
+# bin/compile <build-dir> <cache-dir> <env-dir>
+set -euo pipefail
 
 MONIT_VERSION="5.26.0"
+MONIT_SHA256="87fc4568a3af9a2be89040efb169e3a2e47b262f99e78d5ddde99dd89f02f3c2"
 MONIT_SOURCE="https://mmonit.com/monit/dist/monit-$MONIT_VERSION.tar.gz"
-MONIT_SOURCE_DIR="source/monit"
 MONIT_VENDOR="vendor/monit"
 
-GETTEXT_BINARY="http://heroku-monit.s3.amazonaws.com/gettext-0.18.tgz"
-GETTEXT_VENDOR="vendor/gettext"
+# Change BUILD_REVISION when the way monit is built changes, so that cached builds are rebuilt.
+# The stack is part of the cache key because the binary links against the stack's libraries.
+BUILD_REVISION="3"
+BUILD_VERSION="$MONIT_VERSION-$BUILD_REVISION-${STACK:-unknown-stack}"
 
 BUILD_DIR=$1
 CACHE_DIR=$2
-CACHE_BUILD_VERSION_FILE="$CACHE_DIR/BUILD_VERSION"
+ENV_DIR=${3:-}
+CACHE_BUILD_VERSION_FILE="$CACHE_DIR/monit-build-version"
 
-if [ ! -d $CACHE_DIR ]; then
-  echo "-----> Creating cache dir ($CACHE_DIR) for optimisation of future builds/pushes"
-  mkdir $CACHE_DIR
+# RECOMPILE_MONIT=1 forces a rebuild. Heroku passes config vars as files in ENV_DIR.
+RECOMPILE_MONIT=${RECOMPILE_MONIT:-}
+if [ -z "$RECOMPILE_MONIT" ] && [ -n "$ENV_DIR" ] && [ -f "$ENV_DIR/RECOMPILE_MONIT" ]; then
+  RECOMPILE_MONIT=$(cat "$ENV_DIR/RECOMPILE_MONIT")
 fi
 
-function check_requires_rebuild {
-  echo "-----> Checking environment for presence of installed Monit"
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
 
-  # Pre-existing build?
-  if [ -e $CACHE_BUILD_VERSION_FILE ]; then
-    CACHE_BUILD_VERSION=`cat $CACHE_DIR/BUILD_VERSION`
+mkdir -p "$CACHE_DIR" "$BUILD_DIR/$MONIT_VENDOR" "$BUILD_DIR/bin"
 
-    if [ "$CACHE_BUILD_VERSION" == "$MONIT_VERSION" ]; then
-      echo "-----> Existing and up-to-date app detected (v$CACHE_BUILD_VERSION). No need to re-compile"
-      cp -r $CACHE_DIR/vendor $BUILD_DIR/vendor
-      cp -r $CACHE_DIR/bin $BUILD_DIR/bin
-      echo "-----> Done"
-      exit 0
-    fi
+CACHED_VERSION=""
+if [ -f "$CACHE_BUILD_VERSION_FILE" ]; then
+  CACHED_VERSION=$(cat "$CACHE_BUILD_VERSION_FILE")
+fi
 
-    echo "-----> Existing environment will be modified (from v$CACHE_BUILD_VERSION), installing Monit v$MONIT_VERSION"
-
-  else
-    echo "-----> New environment detected, installing Monit v$MONIT_VERSION"
-  fi
-}
-
-# Check if source exists, if it does - don't re-build!
-# RECOMPILE_MONIT environment config can be set to override
-if [ "$RECOMPILE_MONIT" != "1" ]; then
-  check_requires_rebuild
+if [ "$RECOMPILE_MONIT" != "1" ] && [ "$CACHED_VERSION" == "$BUILD_VERSION" ]; then
+  echo "-----> Using cached Monit build ($BUILD_VERSION)"
+  cp -R "$CACHE_DIR/$MONIT_VENDOR/." "$BUILD_DIR/$MONIT_VENDOR/"
 else
-  echo "-----> Explicit re-build requested, re-building"
+  echo "-----> Building Monit ($BUILD_VERSION, cached: ${CACHED_VERSION:-none})"
+
+  curl --fail --silent --show-error --location --retry 3 "$MONIT_SOURCE" -o "$WORK_DIR/monit.tar.gz"
+  echo "$MONIT_SHA256  $WORK_DIR/monit.tar.gz" | sha256sum --check --quiet
+  tar -xzf "$WORK_DIR/monit.tar.gz" -C "$WORK_DIR"
+
+  (
+    cd "$WORK_DIR/monit-$MONIT_VERSION"
+    ./configure --prefix="$BUILD_DIR/$MONIT_VENDOR" --without-pam
+    make
+    make install
+  )
+
+  # Remove only this buildpack's cache entries, including those of older versions.
+  rm -rf "${CACHE_DIR:?}/$MONIT_VENDOR" "${CACHE_DIR:?}/vendor/gettext" \
+    "${CACHE_DIR:?}/bin/pre-web-monit.sh" "${CACHE_DIR:?}/BUILD_VERSION"
+  mkdir -p "$CACHE_DIR/$MONIT_VENDOR"
+  cp -R "$BUILD_DIR/$MONIT_VENDOR/." "$CACHE_DIR/$MONIT_VENDOR/"
+  echo "$BUILD_VERSION" >"$CACHE_BUILD_VERSION_FILE"
 fi
 
-# Vendor Monit
-echo "-----> Downloading monit"
-echo "$BUILD_DIR/$MONIT_SOURCE_DIR"
-mkdir -p $BUILD_DIR/$MONIT_SOURCE_DIR
-curl $MONIT_SOURCE -o - | tar -xz -C $BUILD_DIR -f -
-
-echo "-----> Compiling monit"
-cd $BUILD_DIR/monit-$MONIT_VERSION
-./configure --prefix="$BUILD_DIR/$MONIT_VENDOR" --without-pam
-make
-make install
-
-# Vendor GNU gettext
-echo "-----> Downloading gettext"
-mkdir -p $BUILD_DIR/$GETTEXT_VENDOR
-curl $GETTEXT_BINARY -o - | tar -xz -C $BUILD_DIR/$GETTEXT_VENDOR -f -
-
-mkdir -p $BUILD_DIR/bin
-
-echo "-----> Generating the pre-web-monit script"
-cat >>$BUILD_DIR/bin/pre-web-monit.sh <<'EOF'
+echo "-----> Writing bin/pre-web-monit.sh"
+cat >"$BUILD_DIR/bin/pre-web-monit.sh" <<'EOF'
 #!/usr/bin/env bash
+# Renders monitrc and conf.d/* with the dyno's environment, then starts Monit in the foreground as a
+# background process. In the foreground, Monit and its exec actions write to the dyno's log stream.
+set -euo pipefail
 
-mkdir -p conf.d
-mkdir -p tmp/conf
-
-if [ "$SYSTEM_NAME" == "" ]; then
-  export SYSTEM_NAME=web
+if ! command -v envsubst >/dev/null; then
+  echo "pre-web-monit.sh: envsubst not found, Monit not started" >&2
+  exit 1
 fi
 
-for f in `ls conf.d`
-do
-  echo "Processing conf.d/$f file..."
-  (cat  conf.d/$f | vendor/gettext/bin/envsubst) > tmp/conf/$f.tmp && mv tmp/conf/$f.tmp conf.d/$f
+mkdir -p conf.d tmp/conf
+
+export SYSTEM_NAME="${SYSTEM_NAME:-web}"
+
+for f in conf.d/*; do
+  [ -f "$f" ] || continue
+  echo "Processing $f file..."
+  tmp="tmp/conf/$(basename "$f").tmp"
+  envsubst <"$f" >"$tmp"
+  mv "$tmp" "$f"
 done
 
-(cat monitrc | vendor/gettext/bin/envsubst) > monitrc.tmp && mv monitrc.tmp monitrc
+envsubst <monitrc >monitrc.tmp
+mv monitrc.tmp monitrc
+chmod 600 monitrc
 
-vendor/monit/bin/monit -c monitrc -v
+vendor/monit/bin/monit -c monitrc -t
+vendor/monit/bin/monit -c monitrc -I &
+echo "pre-web-monit.sh: Monit started (pid $!)"
 EOF
-chmod +x $BUILD_DIR/bin/pre-web-monit.sh
-
-# Cache build for future
-echo $MONIT_VERSION > $CACHE_BUILD_VERSION_FILE
-cp -r $BUILD_DIR/vendor $CACHE_DIR/vendor
-cp -r $BUILD_DIR/bin $CACHE_DIR/bin
+chmod +x "$BUILD_DIR/bin/pre-web-monit.sh"
 
 echo "-----> Done"
