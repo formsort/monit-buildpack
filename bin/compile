@@ -1,98 +1,101 @@
 #!/usr/bin/env bash
 # bin/compile <build-dir> <cache-dir>
+set -euo pipefail
 
 MONIT_VERSION="5.26.0"
+MONIT_SHA256="87fc4568a3af9a2be89040efb169e3a2e47b262f99e78d5ddde99dd89f02f3c2"
 MONIT_SOURCE="https://mmonit.com/monit/dist/monit-$MONIT_VERSION.tar.gz"
-MONIT_SOURCE_DIR="source/monit"
 MONIT_VENDOR="vendor/monit"
 
-GETTEXT_BINARY="http://heroku-monit.s3.amazonaws.com/gettext-0.18.tgz"
-GETTEXT_VENDOR="vendor/gettext"
+# Change BUILD_REVISION when the build output changes, so that cached builds are rebuilt.
+BUILD_REVISION="2"
+BUILD_VERSION="$MONIT_VERSION-$BUILD_REVISION"
 
 BUILD_DIR=$1
 CACHE_DIR=$2
 CACHE_BUILD_VERSION_FILE="$CACHE_DIR/BUILD_VERSION"
 
-if [ ! -d $CACHE_DIR ]; then
-  echo "-----> Creating cache dir ($CACHE_DIR) for optimisation of future builds/pushes"
-  mkdir $CACHE_DIR
-fi
+mkdir -p "$CACHE_DIR"
 
 function check_requires_rebuild {
   echo "-----> Checking environment for presence of installed Monit"
 
-  # Pre-existing build?
-  if [ -e $CACHE_BUILD_VERSION_FILE ]; then
-    CACHE_BUILD_VERSION=`cat $CACHE_DIR/BUILD_VERSION`
+  if [ -e "$CACHE_BUILD_VERSION_FILE" ]; then
+    CACHE_BUILD_VERSION=$(cat "$CACHE_BUILD_VERSION_FILE")
 
-    if [ "$CACHE_BUILD_VERSION" == "$MONIT_VERSION" ]; then
-      echo "-----> Existing and up-to-date app detected (v$CACHE_BUILD_VERSION). No need to re-compile"
-      cp -r $CACHE_DIR/vendor $BUILD_DIR/vendor
-      cp -r $CACHE_DIR/bin $BUILD_DIR/bin
+    if [ "$CACHE_BUILD_VERSION" == "$BUILD_VERSION" ]; then
+      echo "-----> Existing and up-to-date build detected ($CACHE_BUILD_VERSION). No need to re-compile"
+      mkdir -p "$BUILD_DIR/$MONIT_VENDOR" "$BUILD_DIR/bin"
+      cp -R "$CACHE_DIR/$MONIT_VENDOR/." "$BUILD_DIR/$MONIT_VENDOR/"
+      cp "$CACHE_DIR/bin/pre-web-monit.sh" "$BUILD_DIR/bin/pre-web-monit.sh"
       echo "-----> Done"
       exit 0
     fi
 
-    echo "-----> Existing environment will be modified (from v$CACHE_BUILD_VERSION), installing Monit v$MONIT_VERSION"
-
+    echo "-----> Cached build is $CACHE_BUILD_VERSION, building $BUILD_VERSION"
   else
     echo "-----> New environment detected, installing Monit v$MONIT_VERSION"
   fi
 }
 
-# Check if source exists, if it does - don't re-build!
-# RECOMPILE_MONIT environment config can be set to override
-if [ "$RECOMPILE_MONIT" != "1" ]; then
+# RECOMPILE_MONIT=1 forces a rebuild.
+if [ "${RECOMPILE_MONIT:-}" != "1" ]; then
   check_requires_rebuild
 else
   echo "-----> Explicit re-build requested, re-building"
 fi
 
-# Vendor Monit
 echo "-----> Downloading monit"
-echo "$BUILD_DIR/$MONIT_SOURCE_DIR"
-mkdir -p $BUILD_DIR/$MONIT_SOURCE_DIR
-curl $MONIT_SOURCE -o - | tar -xz -C $BUILD_DIR -f -
+SOURCE_TARBALL=$(mktemp)
+curl --fail --silent --show-error --location --retry 3 "$MONIT_SOURCE" -o "$SOURCE_TARBALL"
+echo "$MONIT_SHA256  $SOURCE_TARBALL" | sha256sum --check --quiet
+SOURCE_DIR=$(mktemp -d)
+tar -xzf "$SOURCE_TARBALL" -C "$SOURCE_DIR"
 
 echo "-----> Compiling monit"
-cd $BUILD_DIR/monit-$MONIT_VERSION
-./configure --prefix="$BUILD_DIR/$MONIT_VENDOR" --without-pam
-make
-make install
+(
+  cd "$SOURCE_DIR/monit-$MONIT_VERSION"
+  ./configure --prefix="$BUILD_DIR/$MONIT_VENDOR" --without-pam
+  make
+  make install
+)
+rm -rf "${SOURCE_DIR:?}" "$SOURCE_TARBALL"
 
-# Vendor GNU gettext
-echo "-----> Downloading gettext"
-mkdir -p $BUILD_DIR/$GETTEXT_VENDOR
-curl $GETTEXT_BINARY -o - | tar -xz -C $BUILD_DIR/$GETTEXT_VENDOR -f -
-
-mkdir -p $BUILD_DIR/bin
+mkdir -p "$BUILD_DIR/bin"
 
 echo "-----> Generating the pre-web-monit script"
-cat >>$BUILD_DIR/bin/pre-web-monit.sh <<'EOF'
+cat >"$BUILD_DIR/bin/pre-web-monit.sh" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v envsubst >/dev/null; then
+  echo "pre-web-monit.sh: envsubst not found, monit not started" >&2
+  exit 1
+fi
 
 mkdir -p conf.d
 mkdir -p tmp/conf
 
-if [ "$SYSTEM_NAME" == "" ]; then
-  export SYSTEM_NAME=web
-fi
+export SYSTEM_NAME="${SYSTEM_NAME:-web}"
 
-for f in `ls conf.d`
-do
-  echo "Processing conf.d/$f file..."
-  (cat  conf.d/$f | vendor/gettext/bin/envsubst) > tmp/conf/$f.tmp && mv tmp/conf/$f.tmp conf.d/$f
+for f in conf.d/*; do
+  [ -e "$f" ] || continue
+  echo "Processing $f file..."
+  envsubst <"$f" >"tmp/conf/$(basename "$f").tmp" && mv "tmp/conf/$(basename "$f").tmp" "$f"
 done
 
-(cat monitrc | vendor/gettext/bin/envsubst) > monitrc.tmp && mv monitrc.tmp monitrc
+envsubst <monitrc >monitrc.tmp && mv monitrc.tmp monitrc
+chmod 600 monitrc
 
 vendor/monit/bin/monit -c monitrc -v
 EOF
-chmod +x $BUILD_DIR/bin/pre-web-monit.sh
+chmod +x "$BUILD_DIR/bin/pre-web-monit.sh"
 
-# Cache build for future
-echo $MONIT_VERSION > $CACHE_BUILD_VERSION_FILE
-cp -r $BUILD_DIR/vendor $CACHE_DIR/vendor
-cp -r $BUILD_DIR/bin $CACHE_DIR/bin
+echo "-----> Caching the build"
+rm -rf "${CACHE_DIR:?}/vendor" "${CACHE_DIR:?}/bin"
+mkdir -p "$CACHE_DIR/$MONIT_VENDOR" "$CACHE_DIR/bin"
+cp -R "$BUILD_DIR/$MONIT_VENDOR/." "$CACHE_DIR/$MONIT_VENDOR/"
+cp "$BUILD_DIR/bin/pre-web-monit.sh" "$CACHE_DIR/bin/pre-web-monit.sh"
+echo "$BUILD_VERSION" >"$CACHE_BUILD_VERSION_FILE"
 
 echo "-----> Done"

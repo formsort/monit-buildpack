@@ -82,11 +82,9 @@ See the LICENSE file for more details.
 
 ### Dependencies
 
-[Monit][monit] is downloaded as source code and built on Heroku and is licensed independently under the [GNU Affero General Public License][affero].
+[Monit][monit] is downloaded as source code, checked against its SHA-256 checksum, and built on Heroku. It is licensed independently under the [GNU Affero General Public License][affero].
 
-[GNU gettext][gettext] is downloaded as a binary and is licensed independently under the [GNU General Public License][gpl]
+The start script uses `envsubst` from the Heroku stack image (Ubuntu package `gettext-base`), which the Heroku-22 and Heroku-24 runtime images include.
 
 [monit]: http://mmonit.com/monit/
-[gettext]: http://www.gnu.org/software/gettext/
-[gpl]: http://www.gnu.org/licenses/gpl.html
 [affero]: http://www.gnu.org/licenses/agpl.html
